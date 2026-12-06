@@ -23,5 +23,6 @@ if (!defined('FF_LOG_TABLE')) {
 require_once __DIR__ . '/stubs/wc-classes.php';
 require_once __DIR__ . '/stubs/wp-stubs.php';
 require_once __DIR__ . '/../includes/class-ff-order-meta.php';
+require_once __DIR__ . '/../includes/class-ff-conflict.php';
 require_once __DIR__ . '/../includes/class-ff-invoice-mapper.php';
 require_once __DIR__ . '/../includes/class-ff-order-hooks.php';

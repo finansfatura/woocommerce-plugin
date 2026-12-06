@@ -28,6 +28,9 @@ class FF_Order_Meta
     public const DOC_TYPE           = '_ff_doc_type';
     public const RETRY_COUNT        = '_ff_retry_count';
     public const LAST_ERROR         = '_ff_last_error';
+    // Finansfatura "isleniyor" (409) dedikce bekleme sayisi; RETRY_COUNT'tan
+    // ayri, cunku bu bir hata degil ve deneme hakkini yakmamali.
+    public const WAIT_COUNT         = '_ff_wait_count';
 
     public static function get(WC_Abstract_Order $order, string $key, string $default = ''): string
     {
