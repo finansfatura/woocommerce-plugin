@@ -28,9 +28,35 @@ if (!function_exists('is_admin')) {
 if (!function_exists('add_action')) {
     function add_action(...$args): void {}
 }
-if (!function_exists('function_exists_as_schedule')) {
-    // as_schedule_single_action is intentionally NOT defined: the retry path
-    // checks for it and stays quiet when Action Scheduler is absent.
+// Action Scheduler + wc_get_order, recorded so tests can assert what got
+// scheduled. Reset by the tests through ff_test_reset().
+$GLOBALS['ff_scheduled'] = [];
+$GLOBALS['ff_orders'] = [];
+if (!function_exists('as_schedule_single_action')) {
+    function as_schedule_single_action($ts, $hook, $args = [], $group = ''): int
+    {
+        $GLOBALS['ff_scheduled'][] = ['ts' => $ts, 'hook' => $hook, 'args' => $args, 'group' => $group];
+        return count($GLOBALS['ff_scheduled']);
+    }
+}
+if (!function_exists('as_has_scheduled_action')) {
+    function as_has_scheduled_action($hook, $args = null, $group = ''): bool
+    {
+        foreach ($GLOBALS['ff_scheduled'] as $a) {
+            if ($a['hook'] === $hook && ($args === null || $a['args'] === $args)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+if (!function_exists('wc_get_order')) {
+    function wc_get_order($id) { return $GLOBALS['ff_orders'][(int) $id] ?? false; }
+}
+function ff_test_reset(): void
+{
+    $GLOBALS['ff_scheduled'] = [];
+    $GLOBALS['ff_orders'] = [];
 }
 
 /** Scripted API double. Each method returns the next queued response. */

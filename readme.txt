@@ -4,7 +4,7 @@ Tags: woocommerce, e-fatura, e-arsiv, invoice, turkey
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.0.2
+Stable tag: 1.0.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -60,6 +60,11 @@ The number is assigned by the integrator after the document is issued; it is not
 Send the callback URL shown on the settings screen to partner@finansfatura.com to receive a client_id / client_secret for your store, enter them on the settings screen and click "Connect to Finansfatura". Stores without a registered callback can keep using an API key.
 
 == Changelog ==
+
+= 1.0.3 =
+* When Finansfatura is already processing the same order in another request (HTTP 409 "in progress"), the plugin no longer marks the order as failed: it notes it once and checks again a minute later without using up a retry.
+* Sale-only pushes (automatic invoicing off) are now retried after temporary errors too.
+* A scheduled invoice retry is skipped when the invoice has already been issued meanwhile.
 
 = 1.0.2 =
 * Text domain changed to `finansfatura-for-woocommerce` to match the WordPress.org slug.

@@ -18,11 +18,19 @@ if (!defined('ABSPATH')) {
  * Retries lean on Action Scheduler (WooCommerce ships it) and only fire for
  * failures the API marked retryable — a rejected payload is not worth
  * re-sending unchanged.
+ *
+ * 409 "isleniyor": ayni siparis o an baska bir istekte (ikinci kanca, cift
+ * tik) isleniyor. Hata degil — not "basarisiz" yazilmaz, deneme hakki yanmaz,
+ * bir dakika sonra yeniden sorulur ve "zaten aktarildi" cevabi meta'yi doldurur.
  */
 class FF_Order_Hooks
 {
     public const RETRY_HOOK = 'ff_retry_issue';
+    public const RETRY_SALE_HOOK = 'ff_retry_sale';
     public const MAX_RETRIES = 3;
+    public const IN_PROGRESS_DELAY = 60;
+    /** Sunucu takili isi 10 dk'da birakiyor; 20 dk sonra saticiya birak. */
+    public const MAX_IN_PROGRESS_WAITS = 20;
 
     public static function boot(): void
     {
@@ -30,6 +38,7 @@ class FF_Order_Hooks
         add_action('woocommerce_order_status_completed', [__CLASS__, 'on_completed'], 20, 1);
         add_action('woocommerce_order_refunded', [__CLASS__, 'on_refunded'], 20, 2);
         add_action(self::RETRY_HOOK, [__CLASS__, 'on_retry'], 10, 2);
+        add_action(self::RETRY_SALE_HOOK, [__CLASS__, 'on_retry_sale'], 10, 1);
 
         if (is_admin()) {
             add_action('add_meta_boxes', [__CLASS__, 'register_meta_box']);
@@ -69,8 +78,12 @@ class FF_Order_Hooks
             return;
         }
         $order = wc_get_order($order_id);
-        if ($order) {
-            self::ensure_sale($order);
+        if (!$order) {
+            return;
+        }
+        $txn = self::ensure_sale($order);
+        if (is_wp_error($txn)) {
+            self::maybe_retry($order, null, $txn, self::RETRY_SALE_HOOK);
         }
     }
 
@@ -81,10 +94,15 @@ class FF_Order_Hooks
         if (!$order) {
             return;
         }
+        $invoice = FF_Settings::is_enabled('auto_invoice') && FF_Order_Meta::get($order, FF_Order_Meta::INVOICE_ID) === '';
         if (FF_Settings::is_enabled('auto_sale')) {
-            self::ensure_sale($order);
+            $txn = self::ensure_sale($order);
+            // Fatura adimi kendi denemesini kuruyor; yalniz satis varsa burada.
+            if (is_wp_error($txn) && !$invoice) {
+                self::maybe_retry($order, null, $txn, self::RETRY_SALE_HOOK);
+            }
         }
-        if (FF_Settings::is_enabled('auto_invoice') && FF_Order_Meta::get($order, FF_Order_Meta::INVOICE_ID) === '') {
+        if ($invoice) {
             self::issue_invoice($order, null);
         }
     }
@@ -108,7 +126,26 @@ class FF_Order_Hooks
             return;
         }
         $refund = $refund_id ? wc_get_order($refund_id) : null;
-        self::issue_invoice($order, $refund instanceof WC_Order_Refund ? $refund : null);
+        $refund = $refund instanceof WC_Order_Refund ? $refund : null;
+        // Bu arada kesildiyse (elle, ya da "isleniyor" diyen kazanan istekle)
+        // tekrar kesmeye gerek yok.
+        if (!$refund && FF_Order_Meta::get($order, FF_Order_Meta::INVOICE_ID) !== '') {
+            return;
+        }
+        self::issue_invoice($order, $refund);
+    }
+
+    /** Yalniz satis adimi icin yeniden deneme (fatura otomatik degilse). */
+    public static function on_retry_sale(int $order_id): void
+    {
+        $order = wc_get_order($order_id);
+        if (!$order || FF_Order_Meta::get($order, FF_Order_Meta::TRANSACTION_ID) !== '') {
+            return;
+        }
+        $txn = self::ensure_sale($order);
+        if (is_wp_error($txn)) {
+            self::maybe_retry($order, null, $txn, self::RETRY_SALE_HOOK);
+        }
     }
 
     /**
@@ -141,8 +178,10 @@ class FF_Order_Hooks
         ]);
 
         if (is_wp_error($resp)) {
-            /* translators: %s: error message returned by the Finansfatura API */
-            self::record_error($order, $resp, __('Finansfatura satış aktarımı başarısız: %s', 'finansfatura-for-woocommerce'));
+            if (!self::in_progress($resp)) {
+                /* translators: %s: error message returned by the Finansfatura API */
+                self::record_error($order, $resp, __('Finansfatura satış aktarımı başarısız: %s', 'finansfatura-for-woocommerce'));
+            }
             return $resp;
         }
 
@@ -156,8 +195,11 @@ class FF_Order_Hooks
             self::record_error($order, $err, __('Finansfatura satış aktarımı başarısız: %s', 'finansfatura-for-woocommerce'));
             return $err;
         }
-        FF_Order_Meta::set($order, FF_Order_Meta::TRANSACTION_ID, $txn);
-        FF_Order_Meta::set($order, FF_Order_Meta::LAST_ERROR, '');
+        FF_Order_Meta::bulk_set($order, [
+            FF_Order_Meta::TRANSACTION_ID => $txn,
+            FF_Order_Meta::LAST_ERROR     => '',
+            FF_Order_Meta::WAIT_COUNT     => '0',
+        ]);
         $order->save();
 
         if (empty($resp['already_imported'])) {
@@ -199,8 +241,10 @@ class FF_Order_Hooks
         ]);
 
         if (is_wp_error($resp)) {
-            /* translators: %s: error message returned by the Finansfatura API */
-            self::record_error($order, $resp, __('Finansfatura hatası: %s', 'finansfatura-for-woocommerce'));
+            if (!self::in_progress($resp)) {
+                /* translators: %s: error message returned by the Finansfatura API */
+                self::record_error($order, $resp, __('Finansfatura hatası: %s', 'finansfatura-for-woocommerce'));
+            }
             self::maybe_retry($order, $refund, $resp);
             return $resp;
         }
@@ -212,6 +256,7 @@ class FF_Order_Hooks
             FF_Order_Meta::STATUS      => (string) ($resp['status'] ?? ''),
             FF_Order_Meta::DOC_TYPE    => (string) ($payload['document_type'] ?? ''),
             FF_Order_Meta::RETRY_COUNT => '0',
+            FF_Order_Meta::WAIT_COUNT  => '0',
             FF_Order_Meta::LAST_ERROR  => '',
         ]);
         $order->save();
@@ -268,8 +313,12 @@ class FF_Order_Hooks
      * Only failures the API called retryable (429 / 5xx / transport) come back.
      * A 400 will fail identically forever; the merchant has to fix the data.
      */
-    private static function maybe_retry(WC_Order $order, ?WC_Order_Refund $refund, WP_Error $err): void
+    private static function maybe_retry(WC_Order $order, ?WC_Order_Refund $refund, WP_Error $err, string $hook = self::RETRY_HOOK): void
     {
+        if (self::in_progress($err)) {
+            self::wait_in_progress($order, $refund, $err, $hook);
+            return;
+        }
         $data = $err->get_error_data();
         if (empty($data['retryable']) || !function_exists('as_schedule_single_action')) {
             return;
@@ -282,10 +331,52 @@ class FF_Order_Hooks
         }
         as_schedule_single_action(
             time() + (60 * 5 * $count),
-            self::RETRY_HOOK,
-            [$order->get_id(), $refund ? $refund->get_id() : 0],
+            $hook,
+            self::retry_args($order, $refund, $hook),
             'finansfatura'
         );
+    }
+
+    public static function in_progress(WP_Error $err): bool
+    {
+        $data = $err->get_error_data();
+        return is_array($data) && !empty($data['in_progress']);
+    }
+
+    /**
+     * "Isleniyor": bir dakika sonra yeniden sor. Deneme hakki (RETRY_COUNT)
+     * yanmaz, not yalniz ilk seferde dusulur. Sunucu takili isi 10 dakikada
+     * biraktigi icin sinirsiz degil: MAX_IN_PROGRESS_WAITS sonra saticiya kalir.
+     */
+    private static function wait_in_progress(WC_Order $order, ?WC_Order_Refund $refund, WP_Error $err, string $hook): void
+    {
+        $waits = (int) FF_Order_Meta::get($order, FF_Order_Meta::WAIT_COUNT, '0') + 1;
+        FF_Order_Meta::set($order, FF_Order_Meta::WAIT_COUNT, (string) $waits);
+        if ($waits > self::MAX_IN_PROGRESS_WAITS) {
+            FF_Order_Meta::set($order, FF_Order_Meta::LAST_ERROR, __('Finansfatura bu siparişi uzun süredir işliyor. "Durumu yenile" ile kontrol edin, gerekirse tekrar deneyin.', 'finansfatura-for-woocommerce'));
+            $order->save();
+            return;
+        }
+        $order->save();
+        if ($waits === 1) {
+            $order->add_order_note($err->get_error_message());
+        }
+        if (!function_exists('as_schedule_single_action')) {
+            return;
+        }
+        $args = self::retry_args($order, $refund, $hook);
+        if (function_exists('as_has_scheduled_action') && as_has_scheduled_action($hook, $args, 'finansfatura')) {
+            return;
+        }
+        as_schedule_single_action(time() + self::IN_PROGRESS_DELAY, $hook, $args, 'finansfatura');
+    }
+
+    /** @return array<int,int> */
+    private static function retry_args(WC_Order $order, ?WC_Order_Refund $refund, string $hook): array
+    {
+        return $hook === self::RETRY_SALE_HOOK
+            ? [$order->get_id()]
+            : [$order->get_id(), $refund ? $refund->get_id() : 0];
     }
 
     public static function register_meta_box(): void

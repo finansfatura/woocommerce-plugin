@@ -98,10 +98,14 @@ class FF_Api_Client
         try {
             return $fn($this->client);
         } catch (FinansfaturaException $e) {
-            return new WP_Error('ff_api_error', self::message($e), [
-                'status'    => $e->status,
-                'retryable' => $e->retryable,
-                'body'      => $e->body,
+            $in_progress = FF_Conflict::is_in_progress($e->status, $e->body);
+            return new WP_Error('ff_api_error', $in_progress ? FF_Conflict::message() : self::message($e), [
+                'status'      => $e->status,
+                // "Isleniyor" bir hata degil: kazanan istek satisi/belgeyi
+                // olusturuyor, birazdan tekrar "zaten aktarildi" alir.
+                'retryable'   => $in_progress || $e->retryable,
+                'in_progress' => $in_progress,
+                'body'        => $e->body,
             ]);
         } catch (\Throwable $e) {
             return new WP_Error('ff_api_error', $e->getMessage(), ['retryable' => false]);
