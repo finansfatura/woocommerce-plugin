@@ -256,6 +256,8 @@ class FF_Settings
                     <?php endif; ?>
                 </form>
             <?php endif; ?>
+
+            <?php FF_Partner_Code::render(); ?>
         </div>
         <script>
         (function(){
