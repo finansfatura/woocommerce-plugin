@@ -71,4 +71,5 @@ add_action('plugins_loaded', function () {
     FF_OAuth::boot();
     FF_Checkout_Fields::boot();
     FF_Order_Hooks::boot();
+    FF_Partner_Code::boot();
 });
