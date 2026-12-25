@@ -102,7 +102,10 @@ if (!class_exists('WC_Order')) {
 }
 
 if (!class_exists('WC_Order_Refund')) {
-    class WC_Order_Refund extends WC_Abstract_Order {}
+    class WC_Order_Refund extends WC_Abstract_Order
+    {
+        public function get_date_created() { return null; }
+    }
 }
 
 if (!function_exists('home_url')) {

@@ -75,6 +75,7 @@ class FF_Api_Client
 
     public function create_sale(array $order) { return self::pop('create_sale', [$order]); }
     public function issue(array $payload, string $key) { return self::pop('issue', [$payload, $key]); }
+    public function create_refund(array $refund) { return self::pop('create_refund', [$refund]); }
     public function order_status(array $ids) { return self::pop('order_status', [$ids]); }
 
     private static function pop(string $method, array $args)

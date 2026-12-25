@@ -11,6 +11,10 @@ if (!defined('ABSPATH')) {
  *   2. INVOICE — issued on top of that sale, automatically when the order
  *      completes (if the merchant left it on) or from the "Fatura Kes" button.
  *
+ *   3. REFUND — recorded as a return WITHOUT an invoice. Returns are messy
+ *      (partial, disputed, cancelled), so no IADE document is ever issued from
+ *      here; the merchant approves it in the Finansfatura panel.
+ *
  * The button never skips step 1: it creates the missing sale first, then
  * invoices it. Pressing it is a request for a document, not a request to
  * bypass the sale.
@@ -103,7 +107,7 @@ class FF_Order_Hooks
             }
         }
         if ($invoice) {
-            self::issue_invoice($order, null);
+            self::issue_invoice($order);
         }
     }
 
@@ -115,7 +119,7 @@ class FF_Order_Hooks
         $order  = wc_get_order($order_id);
         $refund = wc_get_order($refund_id);
         if ($order && $refund instanceof WC_Order_Refund) {
-            self::issue_invoice($order, $refund);
+            self::send_refund($order, $refund);
         }
     }
 
@@ -126,13 +130,19 @@ class FF_Order_Hooks
             return;
         }
         $refund = $refund_id ? wc_get_order($refund_id) : null;
-        $refund = $refund instanceof WC_Order_Refund ? $refund : null;
-        // Bu arada kesildiyse (elle, ya da "isleniyor" diyen kazanan istekle)
-        // tekrar kesmeye gerek yok.
-        if (!$refund && FF_Order_Meta::get($order, FF_Order_Meta::INVOICE_ID) !== '') {
+        if ($refund_id) {
+            // Silinmis iade icin yapacak is yok; siparise fatura KESILMEZ.
+            if ($refund instanceof WC_Order_Refund) {
+                self::send_refund($order, $refund);
+            }
             return;
         }
-        self::issue_invoice($order, $refund);
+        // Bu arada kesildiyse (elle, ya da "isleniyor" diyen kazanan istekle)
+        // tekrar kesmeye gerek yok.
+        if (FF_Order_Meta::get($order, FF_Order_Meta::INVOICE_ID) !== '') {
+            return;
+        }
+        self::issue_invoice($order);
     }
 
     /** Yalniz satis adimi icin yeniden deneme (fatura otomatik degilse). */
@@ -214,25 +224,23 @@ class FF_Order_Hooks
      *
      * @return array|WP_Error
      */
-    public static function issue_invoice(WC_Order $order, ?WC_Order_Refund $refund)
+    public static function issue_invoice(WC_Order $order)
     {
         $txn = self::ensure_sale($order);
         if (is_wp_error($txn)) {
-            self::maybe_retry($order, $refund, $txn);
+            self::maybe_retry($order, null, $txn);
             return $txn;
         }
 
-        // ponytail: an IADE is deliberately NOT attached to the original sale —
-        // it would count the sale twice. The refund lives as its own document.
-        $payload = FF_Invoice_Mapper::invoice($order, $refund, $refund ? '' : $txn);
-        $key     = FF_Invoice_Mapper::idempotency_key($order, $refund);
+        $payload = FF_Invoice_Mapper::invoice($order, $txn);
+        $key     = FF_Invoice_Mapper::idempotency_key($order);
 
         $client = new FF_Api_Client();
         $resp   = $client->issue($payload, $key);
 
         FF_Logger::write([
             'order_id'        => $order->get_id(),
-            'refund_id'       => $refund ? $refund->get_id() : 0,
+            'refund_id'       => 0,
             'idempotency_key' => $key,
             'payload'         => wp_json_encode($payload),
             'status'          => is_wp_error($resp) ? null : 200,
@@ -245,7 +253,7 @@ class FF_Order_Hooks
                 /* translators: %s: error message returned by the Finansfatura API */
                 self::record_error($order, $resp, __('Finansfatura hatası: %s', 'finansfatura-for-woocommerce'));
             }
-            self::maybe_retry($order, $refund, $resp);
+            self::maybe_retry($order, null, $resp);
             return $resp;
         }
 
@@ -267,6 +275,56 @@ class FF_Order_Hooks
             (string) $payload['document_type'],
             (string) ($resp['ettn'] ?? '—')
         ));
+        return $resp;
+    }
+
+    /**
+     * Records the refund as a draft return. No document is issued and the
+     * order's own invoice meta is left alone.
+     *
+     * @return array|WP_Error
+     */
+    public static function send_refund(WC_Order $order, WC_Order_Refund $refund)
+    {
+        // Sunucu, satisi olmayan iadeyi reddediyor: once satis.
+        $txn = self::ensure_sale($order);
+        if (is_wp_error($txn)) {
+            self::maybe_retry($order, $refund, $txn);
+            return $txn;
+        }
+
+        $payload = FF_Invoice_Mapper::refund($order, $refund);
+        $client  = new FF_Api_Client();
+        $resp    = $client->create_refund($payload);
+
+        FF_Logger::write([
+            'order_id'        => $order->get_id(),
+            'refund_id'       => $refund->get_id(),
+            'idempotency_key' => $payload['external_id'],
+            'payload'         => wp_json_encode($payload),
+            'status'          => is_wp_error($resp) ? null : 200,
+            'body'            => is_wp_error($resp) ? '' : wp_json_encode($resp),
+            'error'           => is_wp_error($resp) ? $resp->get_error_message() : '',
+        ]);
+
+        if (is_wp_error($resp)) {
+            if (!self::in_progress($resp)) {
+                /* translators: %s: error message returned by the Finansfatura API */
+                self::record_error($order, $resp, __('Finansfatura iade aktarımı başarısız: %s', 'finansfatura-for-woocommerce'));
+            }
+            self::maybe_retry($order, $refund, $resp);
+            return $resp;
+        }
+
+        FF_Order_Meta::bulk_set($order, [
+            FF_Order_Meta::RETRY_COUNT => '0',
+            FF_Order_Meta::WAIT_COUNT  => '0',
+            FF_Order_Meta::LAST_ERROR  => '',
+        ]);
+        $order->save();
+        if (empty($resp['already_imported'])) {
+            $order->add_order_note(__('Finansfatura: iade taslak olarak aktarıldı. İade faturasını Finansfatura panelinde Satışlar > İadeler ekranından onaylayın.', 'finansfatura-for-woocommerce'));
+        }
         return $resp;
     }
 
@@ -504,7 +562,7 @@ class FF_Order_Hooks
     public static function ajax_manual_issue(): void
     {
         $order = self::ajax_order();
-        $resp = self::issue_invoice($order, null);
+        $resp = self::issue_invoice($order);
         if (is_wp_error($resp)) {
             wp_send_json_error(['message' => $resp->get_error_message()]);
         }

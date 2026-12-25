@@ -227,7 +227,7 @@ class FF_Settings
                             </label><br/>
                             <label>
                                 <input type="checkbox" name="<?php echo esc_attr($name); ?>[auto_issue_iade_on_refund]" value="yes" <?php checked('yes', $opts['auto_issue_iade_on_refund'] ?? 'yes'); ?> />
-                                <?php esc_html_e('İade oluşturulunca IADE faturası kes', 'finansfatura-for-woocommerce'); ?>
+                                <?php esc_html_e('İade oluşturulunca Finansfatura\'ya taslak olarak aktar (iade faturasını panelden siz onaylarsınız)', 'finansfatura-for-woocommerce'); ?>
                             </label>
                             <p class="description"><?php esc_html_e('Kapatırsanız satış yine aktarılır; faturayı sipariş ekranındaki "Fatura Kes" düğmesinden veya Finansfatura panelinden kesersiniz.', 'finansfatura-for-woocommerce'); ?></p>
                         </td>
