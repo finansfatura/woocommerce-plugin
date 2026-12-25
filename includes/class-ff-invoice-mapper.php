@@ -92,11 +92,10 @@ class FF_Invoice_Mapper
      * `$transaction_id` is the sale's id — without it the invoice hangs off no
      * sale and stays out of the turnover report, the current account and stock.
      */
-    public static function invoice(WC_Order $order, ?WC_Order_Refund $refund, string $transaction_id): array
+    public static function invoice(WC_Order $order, string $transaction_id): array
     {
-        $source = $refund ?: $order;
         $lines = [];
-        foreach (self::billable_items($source) as $item) {
+        foreach (self::billable_items($order) as $item) {
             $qty = self::qty($item);
             if ($qty <= 0) {
                 continue;
@@ -114,16 +113,9 @@ class FF_Invoice_Mapper
             ];
         }
 
-        // A refund entered as an amount rather than per item carries no lines
-        // at all — the common case for "give the customer 50 TL back". An
-        // IADE with zero lines is rejected, so it becomes one line.
-        if ($refund && $lines === []) {
-            $lines[] = self::amount_only_line($refund);
-        }
-
         $opts = [
             'transactionHeaderId' => $transaction_id,
-            'invoiceTypeCode'     => $refund ? 'IADE' : 'SATIS',
+            'invoiceTypeCode'     => 'SATIS',
             'note'                => sprintf(
                 /* translators: %1$s = store name, %2$s = order number */
                 __('%1$s — Sipariş #%2$s', 'finansfatura-for-woocommerce'),
@@ -136,33 +128,98 @@ class FF_Invoice_Mapper
     }
 
     /**
-     * Deterministic per order/refund: retrying never issues a second document
-     * and never charges credits twice.
+     * The refund (POST /v1/integrations/refunds). It becomes a return record
+     * WITHOUT an invoice; the merchant approves the IADE document in the
+     * Finansfatura panel. Same conventions as the sale: KDV-inclusive, and
+     * POSITIVE amounts — the record type says it is a refund, not the sign.
      */
-    public static function idempotency_key(WC_Order $order, ?WC_Order_Refund $refund = null): string
+    public static function refund(WC_Order $order, WC_Order_Refund $refund): array
     {
-        return self::external_id($order) . '_' . ($refund ? (int) $refund->get_id() : 0);
+        $lines = [];
+        foreach (self::billable_items($refund) as $item) {
+            $net   = abs((float) $item->get_total());
+            $tax   = abs((float) $item->get_total_tax());
+            $gross = round($net + $tax, 2);
+            if ($gross <= 0) {
+                continue;
+            }
+            $qty = self::qty($item);
+            $lines[] = [
+                'external_line_id' => (string) $item->get_id(),
+                'sku'              => self::sku($item),
+                'title'            => (string) $item->get_name(),
+                'quantity'         => $qty,
+                'unit_price'       => round($gross / $qty, 4),
+                'vat_rate'         => self::vat_percent($net, $tax),
+                'total_price'      => $gross,
+            ];
+        }
+
+        // A refund entered as an amount rather than per item carries no lines
+        // at all — the common case for "give the customer 50 TL back".
+        if ($lines === []) {
+            $lines[] = self::amount_only_line($order, $refund);
+        }
+
+        $sale = self::sale($order);
+        $date = $refund->get_date_created();
+
+        return [
+            'provider'          => self::PROVIDER,
+            'external_id'       => self::external_id($refund),
+            'order_external_id' => $sale['external_id'],
+            'order_number'      => $sale['order_number'],
+            'refunded_at'       => gmdate('Y-m-d\TH:i:s\Z', $date ? $date->getTimestamp() : time()),
+            'currency'          => $sale['currency'],
+            'total_price'       => round(array_sum(array_column($lines, 'total_price')), 2),
+            'lines'             => $lines,
+            'buyer'             => $sale['buyer'],
+        ];
     }
 
     /**
-     * One KDV-exclusive line standing in for a line-less refund. The tax the
-     * refund itself records is what sets the rate; a refund entered with no
-     * tax is invoiced at 0%.
+     * Deterministic per order: retrying never issues a second document and
+     * never charges credits twice.
+     */
+    public static function idempotency_key(WC_Order $order): string
+    {
+        // "_0" is what released versions send; changing it would let an
+        // already-invoiced order through again.
+        return self::external_id($order) . '_0';
+    }
+
+    /**
+     * One line standing in for a line-less refund. WooCommerce records no tax
+     * on such a refund, so the rate comes from the order.
+     *
+     * ponytail: an order with mixed KDV rates falls back to 0% — splitting an
+     * amount across rates is a decision for the merchant, not a guess here.
      *
      * @return array<string,mixed>
      */
-    private static function amount_only_line(WC_Order_Refund $refund): array
+    private static function amount_only_line(WC_Order $order, WC_Order_Refund $refund): array
     {
-        $gross = abs((float) $refund->get_total());
+        $gross = round(abs((float) $refund->get_total()), 2);
         $tax   = abs((float) $refund->get_total_tax());
-        $net   = round($gross - $tax, 2);
+        $rate  = self::vat_percent($gross - $tax, $tax);
+        if ($tax <= 0) {
+            $rates = [];
+            foreach (self::billable_items($order) as $item) {
+                $net = abs((float) $item->get_total());
+                if ($net > 0) {
+                    $rates[] = self::vat_percent($net, abs((float) $item->get_total_tax()));
+                }
+            }
+            $rates = array_values(array_unique($rates));
+            $rate  = count($rates) === 1 ? $rates[0] : 0.0;
+        }
 
         return [
-            'title'      => __('İade', 'finansfatura-for-woocommerce'),
-            'qty'        => 1,
-            'unit_price' => $net,
-            'unit_code'  => 'C62',
-            'vat_rate'   => $net > 0 ? round($tax / $net, 4) : 0.0,
+            'title'       => __('İade', 'finansfatura-for-woocommerce'),
+            'quantity'    => 1,
+            'unit_price'  => $gross,
+            'vat_rate'    => $rate,
+            'total_price' => $gross,
         ];
     }
 

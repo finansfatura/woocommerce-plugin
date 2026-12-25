@@ -77,7 +77,7 @@ class MapperTest extends TestCase
 
     public function test_invoice_is_vat_exclusive_with_ratio_and_pascal_case(): void
     {
-        $payload = FF_Invoice_Mapper::invoice($this->order(), null, 'txn-1');
+        $payload = FF_Invoice_Mapper::invoice($this->order(), 'txn-1');
 
         self::assertSame('EARSIV', $payload['document_type']);
         self::assertSame('txn-1', $payload['transaction_header_id']);
@@ -103,7 +103,7 @@ class MapperTest extends TestCase
         $shipping->total_tax = 10.0;
         $order->items[] = $shipping;
 
-        $canon = FF_Invoice_Mapper::invoice($order, null, 'txn-1')['canonical'];
+        $canon = FF_Invoice_Mapper::invoice($order, 'txn-1')['canonical'];
 
         // Kargo satırı düşerse fatura, müşterinin ödediğinden az olur.
         self::assertCount(2, $canon['Lines']);
@@ -111,7 +111,7 @@ class MapperTest extends TestCase
         self::assertSame(180.0, $canon['Totals']['GrandTotal']);
     }
 
-    public function test_refund_yields_iade_with_positive_amounts(): void
+    public function test_refund_is_positive_vat_inclusive_and_points_at_the_sale(): void
     {
         $order = $this->order(303);
 
@@ -120,36 +120,31 @@ class MapperTest extends TestCase
         $refund->total = -60.0;
         $refund->items = [$this->item('Ürün', 'SKU-1', -1, -50, -10)];
 
-        $canon = FF_Invoice_Mapper::invoice($order, $refund, '')['canonical'];
+        $out = FF_Invoice_Mapper::refund($order, $refund);
 
-        self::assertSame('IADE', $canon['InvoiceTypeCode']);
-        self::assertSame(1.0, $canon['Lines'][0]['Quantity']);
-        self::assertSame(60.0, $canon['Totals']['GrandTotal']);
+        self::assertStringEndsWith('_9001', $out['external_id']);
+        // İade faturası asıl faturaya bu bağdan atıf yapar.
+        self::assertSame(FF_Invoice_Mapper::sale($order)['external_id'], $out['order_external_id']);
+        self::assertSame(1.0, $out['lines'][0]['quantity']);
+        self::assertSame(60.0, $out['lines'][0]['total_price']);   // KDV dahil
+        self::assertSame(20.0, $out['lines'][0]['vat_rate']);      // yüzde
+        self::assertSame(60.0, $out['total_price']);
+        self::assertSame('12345678901', $out['buyer']['tckn']);
     }
 
-    public function test_amount_only_refund_still_has_a_line(): void
+    public function test_amount_only_refund_takes_the_rate_from_the_order(): void
     {
-        // WooCommerce'de "50 TL iade et" satır seçmeden yapılır; satırsız IADE
-        // reddedilir.
+        // "60 TL iade et": satır da KDV de yok. %0 yazılırsa iade faturası
+        // istisna sebebi ister ve kesilemez.
         $refund = new WC_Order_Refund();
         $refund->id = 9002;
         $refund->total = -60.0;
-        $refund->total_tax = -10.0;
 
-        $canon = FF_Invoice_Mapper::invoice($this->order(), $refund, '')['canonical'];
+        $out = FF_Invoice_Mapper::refund($this->order(), $refund);
 
-        self::assertCount(1, $canon['Lines']);
-        self::assertSame(50.0, $canon['Lines'][0]['UnitPrice']);
-        self::assertSame(0.2, $canon['Lines'][0]['VatRate']);
-        self::assertSame(60.0, $canon['Totals']['GrandTotal']);
-    }
-
-    public function test_refund_is_not_attached_to_the_sale(): void
-    {
-        $payload = FF_Invoice_Mapper::invoice($this->order(), new WC_Order_Refund(), '');
-
-        // Satışa bağlanırsa aynı satış iki kez sayılır.
-        self::assertArrayNotHasKey('transaction_header_id', $payload);
+        self::assertCount(1, $out['lines']);
+        self::assertSame(60.0, $out['lines'][0]['total_price']);
+        self::assertSame(20.0, $out['lines'][0]['vat_rate']);
     }
 
     public function test_ids_are_deterministic_and_store_scoped(): void
@@ -160,13 +155,7 @@ class MapperTest extends TestCase
         self::assertStringStartsWith('wc_', FF_Invoice_Mapper::external_id($order));
         self::assertStringEndsWith('_42', FF_Invoice_Mapper::external_id($order));
 
-        $refund = new WC_Order_Refund();
-        $refund->id = 9001;
-
-        $key = FF_Invoice_Mapper::idempotency_key($order, null);
-        self::assertSame($key, FF_Invoice_Mapper::idempotency_key($order, null));
-        // İade ayrı bir belge: satışın anahtarını paylaşırsa API iade yerine
-        // satış faturasını tekrar döner.
-        self::assertNotSame($key, FF_Invoice_Mapper::idempotency_key($order, $refund));
+        // Yayındaki sürümlerin anahtarı: değişirse faturalı sipariş yeniden kesilir.
+        self::assertSame(FF_Invoice_Mapper::external_id($order) . '_0', FF_Invoice_Mapper::idempotency_key($order));
     }
 }

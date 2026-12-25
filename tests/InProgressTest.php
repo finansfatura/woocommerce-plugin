@@ -127,7 +127,7 @@ class InProgressTest extends TestCase
         ];
         $order = $this->order();
 
-        FF_Order_Hooks::issue_invoice($order, null);
+        FF_Order_Hooks::issue_invoice($order);
 
         self::assertSame('', FF_Order_Meta::get($order, FF_Order_Meta::LAST_ERROR));
         self::assertSame('0', FF_Order_Meta::get($order, FF_Order_Meta::RETRY_COUNT, '0'));

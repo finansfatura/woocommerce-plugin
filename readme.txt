@@ -4,7 +4,7 @@ Tags: woocommerce, e-fatura, e-arsiv, invoice, turkey
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.0.3
+Stable tag: 1.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -22,7 +22,7 @@ Documents are always submitted as e-Arşiv. If the recipient's tax number is reg
 = Features =
 * Individual / corporate recipient selection at checkout with national ID (TCKN) / tax number (VKN) and tax office fields, all written to the sale's invoice recipient
 * Automatic sale transfer when payment is received
-* Automatic invoice when the order is completed, automatic return (IADE) invoice when a refund is created
+* Automatic invoice when the order is completed; refunds are transferred as draft returns that you approve in the Finansfatura panel
 * Manual "Issue invoice", "Transfer sale" and "Refresh status" buttons on the order screen
 * Shipping and fee lines are included in the invoice
 * Connect with an API key or with OAuth 2.0 (authorization code + PKCE)
@@ -60,6 +60,10 @@ The number is assigned by the integrator after the document is issued; it is not
 Send the callback URL shown on the settings screen to partner@finansfatura.com to receive a client_id / client_secret for your store, enter them on the settings screen and click "Connect to Finansfatura". Stores without a registered callback can keep using an API key.
 
 == Changelog ==
+
+= 1.1.0 =
+* Refunds no longer issue a return (IADE) invoice automatically. They are transferred to Finansfatura as draft returns linked to the original sale; approve them one by one or in bulk in the panel.
+* Amount-only refunds now use the order's VAT rate instead of 0%.
 
 = 1.0.3 =
 * When Finansfatura is already processing the same order in another request (HTTP 409 "in progress"), the plugin no longer marks the order as failed: it notes it once and checks again a minute later without using up a retry.

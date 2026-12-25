@@ -164,6 +164,185 @@ $pdf = $ff->download($invoiceId, 'pdf');     // raw bytes; or 'html' / 'xml'
 $ff->cancel($invoiceId);                     // e-Arşiv outright; e-Fatura is a process
 ```
 
+## Refunds
+
+A refund is its **own document** (`IADE`) with its own idempotency key, and it is
+deliberately not attached to the sale — attaching it would count the sale twice.
+Lines carry **positive** amounts; the document type, not the sign, says it is a
+refund.
+
+```php
+$ff->refund([
+    'external_id'       => 'REF-2026-0007',   // your stable refund id
+    'order_external_id' => 'ORD-2026-00184',  // the sale being refunded
+    'currency'          => 'TRY',
+    'total_price'       => 120.0,
+    'lines'             => [/* same shape as the sale's lines */],
+    'buyer'             => [/* same recipient */],
+]);
+```
+
+Refunding a foreign-currency sale uses the ORIGINAL sale's rate, not today's.
+Leave `exchange_rate` out and we look it up from the sale we already hold —
+refunding a months-old sale at today's rate is a wrong declaration. Send it only
+if you keep the rate yourself.
+
+### Issuing the refund document yourself
+
+If you build the refund invoice rather than pushing it through `refund()`, it
+needs the ORIGINAL invoice it refunds — GİB rejects a refund without that
+reference:
+
+```php
+$payload = Payload::earsiv($recipient, $lines, [
+    'invoiceTypeCode' => 'IADE',          // or TEVKIFATIADE / YTBIADE
+    'returnInfo' => ['number' => 'FF32026000000123', 'issue_date' => '2026-09-27'],
+]);
+```
+
+The date is sent as RFC 3339 for you; a bare `2026-09-27` would fail to parse
+server-side and come back as a meaningless 400. `number` is the 16-digit GİB
+invoice number.
+
+This is also where `currency` / `exchangeRate` matter — a refund is the one
+document with no sale to take them from:
+
+```php
+['currency' => 'USD', 'exchangeRate' => 41.37, 'exchangeRateDate' => '2026-09-27']
+```
+
+On a sale, don't send either: the server takes both from the sale itself.
+
+## VAT exemption
+
+**A zero-VAT line cannot be invoiced without an exemption reason** — GİB rejects
+it. The reason is document-level and lands only on the zero-VAT lines; VAT-bearing
+lines are left alone, so a mixed document never looks like the exemption covers
+the taxed lines too.
+
+```php
+$payload = Payload::earsiv($recipient, [
+    ['title' => 'Mal ihracatı', 'qty' => 1, 'unit_price' => 1000.0, 'vat_rate' => 0],
+    ['title' => 'Kargo',        'qty' => 1, 'unit_price' => 100.0,  'vat_rate' => 0.20],
+], [
+    'transactionHeaderId' => $sale['transaction_id'],
+    'exemptionCode'   => '301',                  // GİB 2xx (partial) / 3xx (full)
+    'exemptionReason' => '11/1-a Mal ihracatı',
+]);
+```
+
+Both are required together: GİB will not take an empty `cbc:TaxExemptionReason`,
+and a code with no text declares nothing. Leave them out with a zero-VAT line
+present and this throws before the request.
+
+On a sale, send `invoice_exemption_code` + `invoice_exemption_reason` instead —
+the reason is then stored on the sale and the invoice reads it from there,
+whichever way it is later issued.
+
+**Do not send the invoice type.** The server derives it from the lines
+(zero-VAT + exemption → `ISTISNA`).
+
+## Scenario (e-Fatura only)
+
+`TEMELFATURA` or `TICARIFATURA`. The difference is legal, not cosmetic: on a
+TEMEL invoice the recipient cannot answer and the document is final; on a TİCARİ
+one they may send KABUL/RED within 8 days. Leave it out and the server uses
+TICARIFATURA. e-Arşiv has no choice.
+
+```php
+$payload = Payload::efatura($recipient, $lines, '', [
+    'transactionHeaderId' => $sale['transaction_id'],
+    'scenario' => 'TEMELFATURA',
+]);
+```
+
+Passing it on a non-e-Fatura document throws: that document's scenario is fixed,
+and silently ignoring your choice is worse than refusing it.
+
+## Withholding and special tax base
+
+Both are per line, and they are opposite situations — withholding splits who
+*pays* the VAT, a special tax base changes what the VAT is *computed on*:
+
+```php
+$payload = Payload::efatura($recipient, [
+    ['title' => 'Temizlik hizmeti', 'qty' => 1, 'unit_price' => 1000.0, 'vat_rate' => 0.20,
+     'withholding_code' => '612', 'withholding_name' => 'Temizlik hizmeti'],
+    ['title' => 'İkinci el araç', 'qty' => 1, 'unit_price' => 550000.0, 'vat_rate' => 0.20,
+     'tax_base_amount' => 50000.0, 'tax_base_code' => '812',
+     'tax_base_reason' => 'İkinci el araç kâr marjı'],
+], '', ['transactionHeaderId' => $sale['transaction_id']]);
+```
+
+**You do not send the withholding rate.** Each GİB code carries a fixed legal
+rate and the server derives it from the code — `612` (cleaning) went from 7/10
+to 9/10 in 2023. If the rate came from you, a GİB update would leave your
+integration filing wrong declarations for years.
+
+`8xx` codes exist in *both* lists (withholding 801-825, special base 801-812)
+but they are different UBL elements and different fields. Putting a code in the
+wrong field is the mistake the format check catches.
+
+Again: no invoice type. The server derives `TEVKIFAT` / `OZELMATRAH` from the
+lines.
+
+## Exchange rates
+
+**You usually don't need these.** Leave `exchange_rate` off a foreign-currency
+sale (or send `0`) and the server fills in the TCMB rate itself, then tells you
+what it used:
+
+```php
+$sale = $ff->createOrder([
+    'external_id' => 'ORD-1', 'currency' => 'USD', /* no exchange_rate */
+    'buyer' => $buyer, 'lines' => $lines,
+]);
+$sale['exchange_rate'];        // 41.37
+$sale['exchange_rate_source']; // "TCMB" — ours. "MANUAL" when you sent your own
+$sale['exchange_rate_date'];   // "27.09.2026" — the bulletin's date
+```
+
+Send your own rate when you want yours instead of ours: it is used verbatim and
+never compared against TCMB. The bulletin is published on weekdays around 15:30
+and not at all at weekends, so a Monday-morning document carries Friday's rate —
+the returned date says so.
+
+A rate is never invented: if the bulletin does not carry that currency the
+request fails with `ERROR_EXCHANGE_RATE_REQUIRED` and asks you for one.
+
+> **`exchangeRates()` / `exchangeRate()` are OAuth-only** — an API key gets 401.
+> The endpoint lives in a service that authenticates sessions, not keys, and is
+> deliberately not opened to them. With a key, let the server fill the rate.
+
+```php
+$rate = $ff->exchangeRate('USD');   // OAuth sessions only
+$all  = $ff->exchangeRates();
+```
+
+## Collecting the payment
+
+Send `payment` on a sale and Finansfatura books the money into one of the
+taxpayer's cash/bank accounts. `checkout_id` has to be one of theirs:
+
+```php
+foreach ($ff->checkouts() as $checkout) {
+    // ['id' => 'chk_1', 'name' => 'Kasa', ...] — let the taxpayer pick
+}
+```
+
+Guessing books money into the wrong account, which is worse than booking none.
+
+## Telling us the document reached your channel
+
+Once you have written the invoice number back onto the order in your own system:
+
+```php
+$ff->invoiceAttached('WHMCS', '4711', $ffInvoiceId);
+```
+
+Nothing about the document changes; this fills the "carried to the channel"
+column in the taxpayer's panel. Safe to repeat.
+
 ## Errors
 
 Failed calls throw a typed exception carrying `->status`, `->body` and
@@ -175,6 +354,7 @@ Failed calls throw a typed exception carrying `->status`, `->body` and
 | `AuthException` | 401 | key/token missing, invalid, revoked or expired | ❌ |
 | `InsufficientCreditsException` | 402 | not enough credits (kontör) | ❌ |
 | `ScopeException` | 403 | missing scope, or endpoint closed to API keys | ❌ |
+| `ConflictException` | 409 | `inProgress()`: the same order/document is being created by another request right now — retry shortly, you get the existing one. Otherwise (`->errorCode`, e.g. `ERROR_TRANSACTION_ALREADY_INVOICED`) a decision, not a retry | ✅ only if `inProgress()` |
 | `OnboardingRequiredException` | 412 | the taxpayer's e-invoice setup is unfinished | ❌ |
 | `RateLimitException` | 429 | too many requests | ✅ |
 | `ProviderException` | 5xx | transient upstream / provider unreachable | ✅ |

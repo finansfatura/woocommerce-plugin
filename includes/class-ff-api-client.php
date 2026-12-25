@@ -58,6 +58,17 @@ class FF_Api_Client
     }
 
     /**
+     * A refund: recorded without an invoice. The merchant approves the IADE
+     * document in the Finansfatura panel.
+     *
+     * @return array|WP_Error
+     */
+    public function create_refund(array $refund)
+    {
+        return $this->call(fn(Client $c) => $c->refund($refund));
+    }
+
+    /**
      * Bulk status by our own order ids. This is where the invoice NUMBER
      * shows up — the issue response never carries it.
      *
